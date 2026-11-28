@@ -1949,6 +1949,16 @@ async function handleSpeakingResponse(activeSock, remoteJid, senderJid, pending,
     recentProgressCache.delete(senderJid);
 
     const label = SPEAKING_TASK_DISPLAY_LABELS[pending.taskType] || pending.taskType;
+    await scheduleMessage({
+      type: "checkin",
+      targetJid: senderJid,
+      targetLabel: person.name,
+      message:
+        `Hey — checking in on that ${label} task you did (scored ${Math.round(result.overallScore)}/90). ` +
+        `Did you get a chance to practice it again, or want to try a different one?`,
+      dueAt: Date.now() + CHECKIN_DELAY_MS,
+      createdBy: "leo",
+    }).catch((err) => console.error("Failed to schedule speaking check-in:", err));
     const contentLine =
       pending.taskType === "answer_short_question"
         ? `Correct: ${result.isCorrect ? "Yes" : "No"}`
@@ -2394,6 +2404,17 @@ async function getGroupName(activeSock, jid) {
   return groupCache.byJid.get(jid) || null;
 }
 
+// Post-score follow-up check-ins — the one proactive-messaging behavior
+// LEO does on his own (everything else only ever replies to a message),
+// explicitly approved for this one case only: a short, personal follow-up
+// a couple of days after a student's essay or speaking task was scored,
+// asking if they worked on the feedback. Reuses the same scheduledMessages
+// infrastructure as user-requested reminders — sent by runScheduler()
+// below like any other scheduled message, just with createdBy: "leo"
+// instead of a real sender JID, so it doesn't show up in a person's own
+// "what do I have scheduled" list.
+const CHECKIN_DELAY_MS = 2 * 24 * 60 * 60 * 1000;
+
 async function scheduleMessage({ type, targetJid, targetLabel, message, dueAt, createdBy }) {
   await SCHEDULED.add({
     type,
@@ -2493,7 +2514,12 @@ async function runScheduler() {
         await db
           .collection("activity")
           .add({
-            title: data.type === "reminder" ? "Sent a reminder" : "Sent a scheduled group message",
+            title:
+              data.type === "reminder"
+                ? "Sent a reminder"
+                : data.type === "checkin"
+                  ? "Sent a student progress check-in"
+                  : "Sent a scheduled group message",
             detail: `${data.targetLabel}: "${data.message.slice(0, 60)}"`,
             type: "ok",
             createdAt: Date.now(),
@@ -3041,6 +3067,16 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                     createdAt: Date.now(),
                   });
                   recentProgressCache.delete(senderJid);
+                  await scheduleMessage({
+                    type: "checkin",
+                    targetJid: senderJid,
+                    targetLabel: person.name,
+                    message:
+                      `Hey — following up on that essay you sent in (scored ${result.overallScore}/90, ${result.band}). ` +
+                      `Did you get a chance to work on anything from the feedback? How'd a redo go, if you tried one?`,
+                    dueAt: Date.now() + CHECKIN_DELAY_MS,
+                    createdBy: "leo",
+                  }).catch((err) => console.error("Failed to schedule essay check-in:", err));
 
                   const dmText =
                     `Essay score: ${result.overallScore}/90 (${result.band})\n\n` +
