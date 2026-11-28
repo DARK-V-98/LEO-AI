@@ -877,6 +877,31 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * same reason a person says "hang on, checking" instead of leaving you on
  * read. Never awaited by the caller's own timing — fire-and-forget other
  * than the WhatsApp send itself. */
+// Small randomized stagger between ANY two outbound WhatsApp sends, across
+// different students/chats — not just within one reply's own multi-part
+// chunks (sendAsMessages below already spaces those out locally). WhatsApp
+// itself (not this code) can rate-limit or flag a linked number for
+// sending many messages in a tight burst, which is a realistic pattern
+// once dozens of students are all getting replies within the same few
+// seconds. Chained rather than per-call-independent so concurrent sends
+// (many students' replies going out around the same moment) still queue
+// one after another with a gap, instead of racing to compute the same
+// "last sent at" timestamp.
+let outboundSendChain = Promise.resolve();
+function pacedOutboundSend(sendFn) {
+  const result = outboundSendChain.then(async () => {
+    await delay(200 + Math.random() * 600);
+    return sendFn();
+  });
+  // Keep the chain alive even if this particular send rejects, so one
+  // failed send doesn't stall every send queued after it.
+  outboundSendChain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
 async function sendWorkingNotice(activeSock, jid, text) {
   try {
     await activeSock.sendMessage(jid, { text });
@@ -931,6 +956,63 @@ function chatMessagesRef(jid) {
 
 const chatMemory = new Map();
 const HISTORY_FOR_AI = 20; // how much recent context to actually send the model
+
+// Lets the trainer persona genuinely refer back to a student's own recent
+// scored work ("last time you practiced Describe Image...") instead of
+// only ever seeing the last 20 raw chat messages. Reuses the scoring
+// submissions already written to Firestore (essaySubmissions,
+// speakingSubmissions) rather than a new denormalized profile doc, so
+// there's nothing extra to keep in sync. Equality-only queries (no
+// orderBy) deliberately — a where+orderBy pair needs a composite Firestore
+// index that doesn't exist yet for these collections, so this sorts the
+// (small, limited) result client-side instead of risking a runtime
+// "needs an index" failure. Cached briefly per student so a burst of
+// messages in one conversation doesn't re-read Firestore on every single
+// message.
+const recentProgressCache = new Map(); // senderJid -> { summary, fetchedAt }
+const RECENT_PROGRESS_CACHE_MS = 10 * 60 * 1000;
+
+async function getRecentProgressSummary(senderJid) {
+  const cached = recentProgressCache.get(senderJid);
+  if (cached && Date.now() - cached.fetchedAt < RECENT_PROGRESS_CACHE_MS) return cached.summary;
+
+  try {
+    const [essaySnap, speakingSnap] = await Promise.all([
+      ESSAY_SUBMISSIONS.where("studentJid", "==", senderJid).limit(10).get(),
+      SPEAKING_SUBMISSIONS.where("studentJid", "==", senderJid).limit(10).get(),
+    ]);
+    const entries = [
+      ...essaySnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          createdAt: data.createdAt || 0,
+          label: `Essay — ${data.overallScore}/90 (${data.band})`,
+        };
+      }),
+      ...speakingSnap.docs.map((d) => {
+        const data = d.data();
+        const label = SPEAKING_TASK_DISPLAY_LABELS[data.taskType] || data.taskType;
+        return { createdAt: data.createdAt || 0, label: `${label} — ${Math.round(data.overallScore)}/90` };
+      }),
+    ]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 3);
+
+    const summary = entries.length
+      ? "This student's recent scored practice (for your own context — refer back to it " +
+        "naturally if relevant, don't just recite the list): " +
+        entries
+          .map((e) => `${e.label} on ${new Date(e.createdAt).toISOString().slice(0, 10)}`)
+          .join("; ") +
+        "."
+      : "";
+    recentProgressCache.set(senderJid, { summary, fetchedAt: Date.now() });
+    return summary;
+  } catch (err) {
+    console.error("Failed to load recent progress summary:", err);
+    return "";
+  }
+}
 
 // Lightweight daily analytics for the dashboard — one Firestore doc per
 // Sri-Lanka-local day (dailyStats/{YYYY-MM-DD}), updated with atomic
@@ -1339,6 +1421,9 @@ async function askLeo(jid, senderJid, isGroup, attachment) {
       const knowledge = retrievePteKnowledge(lastUserMessage?.content || "");
       const knowledgeBlock = formatKnowledgeForPrompt(knowledge);
       if (knowledgeBlock) context = context ? `${context}\n\n${knowledgeBlock}` : knowledgeBlock;
+
+      const progressSummary = await getRecentProgressSummary(senderJid);
+      if (progressSummary) context = context ? `${context}\n\n${progressSummary}` : progressSummary;
     }
 
     const res = await fetch(`${WEB_BASE_URL}/api/chat`, {
@@ -1861,6 +1946,7 @@ async function handleSpeakingResponse(activeSock, remoteJid, senderJid, pending,
       feedback: result.feedback,
       createdAt: Date.now(),
     });
+    recentProgressCache.delete(senderJid);
 
     const label = SPEAKING_TASK_DISPLAY_LABELS[pending.taskType] || pending.taskType;
     const contentLine =
@@ -2954,6 +3040,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                     feedback: result.feedback,
                     createdAt: Date.now(),
                   });
+                  recentProgressCache.delete(senderJid);
 
                   const dmText =
                     `Essay score: ${result.overallScore}/90 (${result.band})\n\n` +
@@ -3390,6 +3477,13 @@ async function startSock() {
       logger,
       printQRInTerminal: false,
     });
+
+    // Every call site sends through sock.sendMessage (or an activeSock
+    // parameter that's just this same instance) — patching it once here
+    // applies the outbound pacing from pacedOutboundSend() everywhere,
+    // with no per-call-site changes needed.
+    const rawSendMessage = sock.sendMessage.bind(sock);
+    sock.sendMessage = (...args) => pacedOutboundSend(() => rawSendMessage(...args));
 
     sock.ev.on("creds.update", saveCreds);
     attachMessageHandler(sock);

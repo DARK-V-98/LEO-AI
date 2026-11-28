@@ -43,6 +43,46 @@ function recordGeminiCall(): void {
   budgetUsed += 1;
 }
 
+// Bounded concurrency for outbound provider calls. Without this, a burst of
+// simultaneous requests (e.g. 50 students messaging at once) fires all of
+// them at the provider in parallel, which is exactly what trips a real-world
+// per-minute rate limit. This doesn't fix the rate limit itself — it just
+// means we queue politely instead of firing everything at once and letting
+// every extra request fail. Per-process only, same caveat as the daily
+// budget counter above (no shared store across instances), but it's real
+// smoothing within one process, which is where all of this app's calls
+// actually originate from (a single Next.js server / WhatsApp bridge
+// process, not truly distributed).
+class ConcurrencyLimiter {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
+// Default of 6 concurrent in-flight calls per provider is a conservative
+// starting point for a free-tier key, not a measured number — tune via env
+// once real per-minute limits are confirmed from the provider dashboards.
+const geminiLimiter = new ConcurrencyLimiter(Number(process.env.GEMINI_MAX_CONCURRENT ?? 6));
+const openRouterLimiter = new ConcurrencyLimiter(Number(process.env.OPENROUTER_MAX_CONCURRENT ?? 6));
+
+function geminiFetch(url: string, init: RequestInit): Promise<Response> {
+  return geminiLimiter.run(() => fetch(url, init));
+}
+
 export type SpeechResult = { audio: string; sampleRate: number };
 
 // "Puck" is one of Gemini TTS's male-sounding prebuilt voices (Google
@@ -65,7 +105,7 @@ export async function generateSpeech(text: string): Promise<SpeechResult | null>
 
   try {
     recordGeminiCall();
-    const res = await fetch(
+    const res = await geminiFetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${key}`,
       {
         method: "POST",
@@ -126,7 +166,7 @@ async function callGeminiForDocument(
     if (!withinGeminiBudget()) return null;
     try {
       recordGeminiCall();
-      const res = await fetch(
+      const res = await geminiFetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: "POST",
@@ -426,7 +466,7 @@ export async function scoreWriting(
     if (!withinGeminiBudget()) return null;
     try {
       recordGeminiCall();
-      const res = await fetch(
+      const res = await geminiFetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: "POST",
@@ -500,7 +540,7 @@ export async function transcribeHandwriting(imageBase64: string, mimeType: strin
     if (!withinGeminiBudget()) return null;
     try {
       recordGeminiCall();
-      const res = await fetch(
+      const res = await geminiFetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: "POST",
@@ -788,7 +828,7 @@ export async function scoreSpeaking(input: SpeakingScoreInput): Promise<Speaking
     if (!withinGeminiBudget()) return null;
     try {
       recordGeminiCall();
-      const res = await fetch(
+      const res = await geminiFetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: "POST",
@@ -913,7 +953,14 @@ const TRAINER_SYSTEM_PROMPT =
   "staff, enrollment numbers) — if it wasn't actually given to you in " +
   "this conversation's context, say you're not sure and that you'll check, " +
   "rather than inventing a specific-sounding answer. Never mention which " +
-  "AI model or technology powers you.";
+  "AI model or technology powers you. " +
+  "If a student sounds frustrated, discouraged, or anxious about their " +
+  "score or progress — not just asking a normal question, but clearly " +
+  "down about it — drop the usual brisk tone for a moment and acknowledge " +
+  "that first, the way a real trainer would, before getting back to the " +
+  "actual advice. A short, genuine line is enough; don't overdo it or " +
+  "turn every reply into a pep talk when they're just asking something " +
+  "ordinary.";
 
 // Free-tier OpenRouter models, tried in order until one responds. Picked
 // from a live /api/admin/openrouter-models check (not from training-data
@@ -935,16 +982,18 @@ async function tryOpenRouter(messages: ChatMessage[]): Promise<string | null> {
 
   for (const model of OPENROUTER_MODELS) {
     try {
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${key}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "https://leo-ai.smartlabs",
-          "X-Title": "LEO AI",
-        },
-        body: JSON.stringify({ model, messages, temperature: 0.6 }),
-      });
+      const res = await openRouterLimiter.run(() =>
+        fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://leo-ai.smartlabs",
+            "X-Title": "LEO AI",
+          },
+          body: JSON.stringify({ model, messages, temperature: 0.6 }),
+        })
+      );
       if (!res.ok) continue;
       const data = await res.json();
       const text = data?.choices?.[0]?.message?.content;
@@ -1070,7 +1119,7 @@ async function tryGemini(
   for (const model of GEMINI_MODELS) {
     try {
       recordGeminiCall();
-      const res = await fetch(
+      const res = await geminiFetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: "POST",
