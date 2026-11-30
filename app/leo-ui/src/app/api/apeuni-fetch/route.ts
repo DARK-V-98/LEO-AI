@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import chromium from "@sparticuz/chromium";
 import { chromium as playwrightChromium } from "playwright-core";
+import { generateApeuniReview } from "@/lib/llmRouter";
 
 // This launches a real headless Chromium subprocess, which needs the
 // Node runtime (the project's Next.js version makes that the only option
@@ -201,11 +202,27 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Found the media URLs but couldn't download them" }, { status: 502 });
   }
 
+  // A real, specific critique (not just the score) — what the response
+  // covered or missed from the image, audible pronunciation/fluency
+  // issues, concrete fixes — generated from the actual audio+image with
+  // the real score given as fixed context so it only explains that
+  // score rather than inventing its own. Best-effort: a null review
+  // still ships the real score and media rather than failing the whole
+  // request over the one non-essential part.
+  const review = await generateApeuniReview(
+    score,
+    image.base64,
+    image.mimeType,
+    audio.base64,
+    audio.mimeType
+  ).catch(() => null);
+
   return NextResponse.json({
     audioBase64: audio.base64,
     audioMimeType: audio.mimeType,
     imageBase64: image.base64,
     imageMimeType: image.mimeType,
     score,
+    review,
   });
 }

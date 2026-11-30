@@ -854,6 +854,88 @@ export async function scoreSpeaking(input: SpeakingScoreInput): Promise<Speaking
   return null;
 }
 
+export type ApeuniReviewScore = {
+  contentScore: number;
+  contentMax: number;
+  pronunciationScore: number;
+  fluencyScore: number;
+  overallScore: number;
+};
+
+const APEUNI_REVIEW_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.5-flash"];
+
+/** A real, specific spoken critique of a Describe Image attempt — what
+ * the response actually covered or missed from the image, concrete
+ * pronunciation/fluency issues audible in the recording, and what to
+ * fix next time. Deliberately NOT a scoring call: the real score
+ * (scraped straight off APEUni's own page, not generated here) is given
+ * as fixed, already-decided context so this never invents or implies a
+ * different number — its only job is to explain *why* that score is
+ * what it is, the way a real trainer talks through a recording with a
+ * student, not recompute it. Returns null on any failure (no key, no
+ * budget, every model unreachable) rather than a generic placeholder. */
+export async function generateApeuniReview(
+  score: ApeuniReviewScore,
+  imageBase64: string,
+  imageMimeType: string,
+  audioBase64: string,
+  audioMimeType: string
+): Promise<string | null> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return null;
+
+  const prompt =
+    "This student's Describe Image attempt has ALREADY been officially scored by the real " +
+    `grading engine: Content ${score.contentScore}/${score.contentMax}, Pronunciation ` +
+    `${score.pronunciationScore}/90, Fluency ${score.fluencyScore}/90, Overall ${score.overallScore}/90. ` +
+    "Those numbers are final and correct — do not state, imply, or suggest any different score. " +
+    "Your only job is to explain WHY those scores are what they are, the way a real PTE trainer " +
+    "talks a student through their own recording: listen to the audio and look at the image, then " +
+    "give specific, concrete observations — what details from the image the response actually " +
+    "covered well or missed, any specific words or sounds that were mispronounced or unclear if you " +
+    "can hear them, specific moments of hesitation/pausing/rushing that hurt fluency, and 1-2 " +
+    "concrete things to actually do differently next time (not vague advice like 'practice more'). " +
+    "Write it as natural spoken English — the way a person actually talks out loud to someone " +
+    "sitting next to them, not a written report: flowing sentences, no numbered list, no headers, " +
+    "no markdown. Don't restate the score numbers themselves (those are delivered separately) — " +
+    "just the specific commentary. About 100-150 words.";
+
+  for (const model of APEUNI_REVIEW_MODELS) {
+    if (!withinGeminiBudget()) return null;
+    try {
+      recordGeminiCall();
+      const res = await geminiFetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { inlineData: { mimeType: imageMimeType, data: imageBase64 } },
+                  { inlineData: { mimeType: audioMimeType, data: audioBase64 } },
+                  { text: prompt },
+                ],
+              },
+            ],
+          }),
+        }
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.find(
+        (p: { text?: string }) => typeof p.text === "string"
+      )?.text;
+      if (text?.trim()) return text.trim();
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 const SYSTEM_PROMPT =
   "You are LEO, the always-on AI operator for SmartLabs. You help staff with " +
   "daily to-dos, leads, ad performance, SEO, LMS admin, and scheduling. Keep " +

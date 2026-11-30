@@ -2192,6 +2192,11 @@ function pcmToOggOpus(pcmBuffer, sampleRate) {
   return new Promise((resolve, reject) => {
     const args = [
       "-f", "s16le", "-ar", String(sampleRate), "-ac", "1", "-i", "pipe:0",
+      // Gemini TTS's raw output plays back noticeably quiet on a phone
+      // speaker — loudnorm brings every voice note up to a consistent,
+      // actually-audible loudness (EBU R128 target) instead of whatever
+      // level the model happened to generate that call.
+      "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
       "-c:a", "libopus", "-ar", "16000", "-ac", "1", "-application", "voip",
       "-f", "ogg", "pipe:1",
     ];
@@ -3216,6 +3221,15 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   fluency:
                     "Work on keeping a steadier pace without long pauses between ideas — that's what's holding fluency back right now.",
                 }[weakest.name];
+                // The real commentary: what was actually wrong/right about
+                // THIS attempt, generated from the actual audio+image with
+                // the real score given as fixed context (see
+                // generateApeuniReview in llmRouter.ts) — not just the
+                // deterministic one-liner above, which only ever names
+                // the single weakest component and never references the
+                // actual content. Falls back to that one-liner if the
+                // review call failed server-side.
+                const commentary = media.review || COACHING_LINE;
 
                 await SPEAKING_SUBMISSIONS.add({
                   studentJid: senderJid,
@@ -3230,7 +3244,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   pronunciationScore: score.pronunciationScore,
                   fluencyScore: score.fluencyScore,
                   overallScore: score.overallScore,
-                  feedback: COACHING_LINE,
+                  feedback: commentary,
                   createdAt: Date.now(),
                 });
                 recentProgressCache.delete(senderJid);
@@ -3245,14 +3259,14 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   createdBy: "leo",
                 }).catch((err) => console.error("Failed to schedule APEUni check-in:", err));
 
-                // A natural flowing sentence, not a numbered list — this
-                // gets read aloud by TTS, and "1. 2. 3." reads badly as
-                // speech even though it's fine in a written reply.
+                // One flowing spoken paragraph, not a numbered list —
+                // "1. 2. 3." reads badly aloud even though it's fine in a
+                // written reply.
                 const spokenText =
                   `Hey — just went through your Describe Image attempt on APEUni. ` +
                   `Your content was ${score.contentScore} out of ${score.contentMax}, pronunciation came in at ` +
                   `${score.pronunciationScore} out of 90, and fluency was ${score.fluencyScore} out of 90 — that puts ` +
-                  `your overall score at ${score.overallScore} out of 90. ${COACHING_LINE}`;
+                  `your overall score at ${score.overallScore} out of 90. ${commentary}`;
                 const ogg = await synthesizeVoiceReply(spokenText).catch((err) => {
                   console.error("APEUni voice feedback synthesis failed:", err);
                   return null;
