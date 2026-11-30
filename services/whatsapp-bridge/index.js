@@ -1898,7 +1898,7 @@ async function fetchApeuniMedia(apeuniUrl) {
     const body = await res.json().catch(() => null);
     throw new Error(body?.error || `Couldn't read that APEUni link (HTTP ${res.status})`);
   }
-  return res.json(); // { audioBase64, audioMimeType, imageBase64, imageMimeType }
+  return res.json(); // { audioBase64, audioMimeType, imageBase64, imageMimeType, score }
 }
 
 /** Step 1 of the speaking-scoring flow: resolves whatever reference
@@ -3193,13 +3193,29 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   "👀 Pulling up that Describe Image attempt — this can take a minute…"
                 );
                 const media = await fetchApeuniMedia(apeuniLinkMatch[0]);
-                const result = await scoreSpeakingViaWebsite({
-                  taskType: "describe_image",
-                  audioBase64: media.audioBase64,
-                  audioMimeType: media.audioMimeType,
-                  imageBase64: media.imageBase64,
-                  imageMimeType: media.imageMimeType,
-                });
+                // APEUni's own page already shows a real AI score for this
+                // attempt ("DI S-ASIA V3") — using that directly, rather
+                // than independently re-scoring the raw audio through our
+                // own engine, is the whole fix here: the two engines don't
+                // agree, and the one the student (and their real lecturer)
+                // already sees on screen is the one that has to win.
+                const score = media.score;
+
+                const contentNormalized = (score.contentScore / score.contentMax) * 90;
+                const components = [
+                  { name: "content", value: contentNormalized },
+                  { name: "pronunciation", value: score.pronunciationScore },
+                  { name: "fluency", value: score.fluencyScore },
+                ];
+                const weakest = components.reduce((a, b) => (b.value < a.value ? b : a));
+                const COACHING_LINE = {
+                  content:
+                    "Try covering a couple more specific details from the image next time — numbers, comparisons, that kind of thing.",
+                  pronunciation:
+                    "A few words weren't landing clearly — slow down slightly on the harder ones and over-enunciate them in practice.",
+                  fluency:
+                    "Work on keeping a steadier pace without long pauses between ideas — that's what's holding fluency back right now.",
+                }[weakest.name];
 
                 await SPEAKING_SUBMISSIONS.add({
                   studentJid: senderJid,
@@ -3208,12 +3224,13 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   taskType: "describe_image",
                   source: "apeuni",
                   sourceUrl: apeuniLinkMatch[0],
-                  transcript: result.transcript,
-                  contentScore: result.contentScore ?? null,
-                  pronunciationScore: result.pronunciationScore,
-                  fluencyScore: result.fluencyScore,
-                  overallScore: result.overallScore,
-                  feedback: result.feedback,
+                  transcript: score.transcript,
+                  contentScore: score.contentScore,
+                  contentMax: score.contentMax,
+                  pronunciationScore: score.pronunciationScore,
+                  fluencyScore: score.fluencyScore,
+                  overallScore: score.overallScore,
+                  feedback: COACHING_LINE,
                   createdAt: Date.now(),
                 });
                 recentProgressCache.delete(senderJid);
@@ -3222,19 +3239,20 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   targetJid: senderJid,
                   targetLabel: person.name,
                   message:
-                    `Hey — checking in on that Describe Image attempt from APEUni (scored ${Math.round(result.overallScore)}/90). ` +
+                    `Hey — checking in on that Describe Image attempt from APEUni (scored ${score.overallScore}/90). ` +
                     `Did you get a chance to practice it again, or want to try a different one?`,
                   dueAt: Date.now() + CHECKIN_DELAY_MS,
                   createdBy: "leo",
                 }).catch((err) => console.error("Failed to schedule APEUni check-in:", err));
 
-                // Voice feedback by design (not text) — this mirrors how a
-                // real lecturer here actually gives this specific kind of
-                // feedback: a short spoken voice note after watching the
-                // student's APEUni attempt, not a written breakdown.
+                // A natural flowing sentence, not a numbered list — this
+                // gets read aloud by TTS, and "1. 2. 3." reads badly as
+                // speech even though it's fine in a written reply.
                 const spokenText =
                   `Hey — just went through your Describe Image attempt on APEUni. ` +
-                  `Overall you're around ${Math.round(result.overallScore)} out of 90. ${result.feedback}`;
+                  `Your content was ${score.contentScore} out of ${score.contentMax}, pronunciation came in at ` +
+                  `${score.pronunciationScore} out of 90, and fluency was ${score.fluencyScore} out of 90 — that puts ` +
+                  `your overall score at ${score.overallScore} out of 90. ${COACHING_LINE}`;
                 const ogg = await synthesizeVoiceReply(spokenText).catch((err) => {
                   console.error("APEUni voice feedback synthesis failed:", err);
                   return null;
@@ -3258,7 +3276,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
                   .collection("activity")
                   .add({
                     title: "Scored an APEUni Describe Image attempt",
-                    detail: `${person.name} — ${Math.round(result.overallScore)}/90`,
+                    detail: `${person.name} — ${score.overallScore}/90`,
                     type: "ok",
                     createdAt: Date.now(),
                   })

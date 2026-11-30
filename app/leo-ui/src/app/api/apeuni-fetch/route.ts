@@ -64,11 +64,82 @@ function guessMimeFromUrl(url: string): string {
   return "application/octet-stream";
 }
 
-/** Loads the APEUni answer page in a real headless browser and watches
+export type ApeuniScore = {
+  contentScore: number;
+  contentMax: number;
+  pronunciationScore: number;
+  fluencyScore: number;
+  overallScore: number;
+  transcript: string;
+};
+
+/** Splits an "X/Y" string (e.g. "6/6", "83/90") into its two numbers. */
+function parseFraction(text: string | null): { value: number; max: number } | null {
+  const match = text?.match(/(\d+)\s*\/\s*(\d+)/);
+  if (!match) return null;
+  return { value: Number(match[1]), max: Number(match[2]) };
+}
+
+/** Reads the score breakdown and transcript APEUni's OWN AI scoring
+ * engine already computed and displays on the page — this is the
+ * authoritative score (what the site calls its "DI S-ASIA V3" model),
+ * not something to independently re-guess by re-scoring the raw audio
+ * through a different engine, which only risks disagreeing with the
+ * number the student (and their real lecturer) already sees on screen.
+ * data-row-key is Ant Design's own stable row identifier (content/
+ * pronunciation/fluency) — independent of display language, unlike the
+ * visible English labels. span[type] selects exactly the per-word
+ * transcript spans, independent of the styled-components class hashes
+ * (which can change on APEUni's own next deploy). */
+async function extractAnswerData(
+  page: import("playwright-core").Page
+): Promise<ApeuniScore | null> {
+  const raw = await page.evaluate(() => {
+    function scoreFor(key: string): string | null {
+      const row = document.querySelector(`tr[data-row-key="${key}"]`);
+      const span = row?.querySelector("td.ant-table-row-cell-break-word span");
+      return span ? span.textContent?.trim() ?? null : null;
+    }
+    const overallEl = document.querySelector("#tips b");
+    const words = Array.from(document.querySelectorAll("span[type]"))
+      .map((s) => s.textContent ?? "")
+      .join(" ");
+    return {
+      content: scoreFor("content"),
+      pronunciation: scoreFor("pronunciation"),
+      fluency: scoreFor("fluency"),
+      overall: overallEl?.textContent?.trim() ?? null,
+      transcript: words.trim(),
+    };
+  });
+
+  const content = parseFraction(raw.content);
+  const pronunciation = parseFraction(raw.pronunciation);
+  const fluency = parseFraction(raw.fluency);
+  const overall = raw.overall ? Number(raw.overall) : NaN;
+  if (!content || !pronunciation || !fluency || !Number.isFinite(overall) || !raw.transcript) {
+    return null;
+  }
+
+  return {
+    contentScore: content.value,
+    contentMax: content.max,
+    pronunciationScore: pronunciation.value,
+    fluencyScore: fluency.value,
+    overallScore: overall,
+    transcript: raw.transcript,
+  };
+}
+
+/** Loads the APEUni answer page in a real headless browser, watches
  * network traffic for the first audio and image URL it loads from a
- * known media host — that's the page's own JS handing us the decrypted
- * data, same as a human watching it in a real browser would see. */
-async function extractMediaUrls(pageUrl: string): Promise<{ audioUrl?: string; imageUrl?: string }> {
+ * known media host (that's the page's own JS handing us the decrypted
+ * data, same as a human watching it in a real browser would see), then
+ * reads the already-computed score breakdown straight off the rendered
+ * page. */
+async function extractAnswerPage(
+  pageUrl: string
+): Promise<{ audioUrl?: string; imageUrl?: string; score: ApeuniScore | null }> {
   const browser = await playwrightChromium.launch({
     args: chromium.args,
     executablePath: await chromium.executablePath(),
@@ -91,7 +162,8 @@ async function extractMediaUrls(pageUrl: string): Promise<{ audioUrl?: string; i
     for (let i = 0; i < 10 && (!found.audioUrl || !found.imageUrl); i++) {
       await page.waitForTimeout(500);
     }
-    return found;
+    const score = await extractAnswerData(page).catch(() => null);
+    return { ...found, score };
   } finally {
     await browser.close();
   }
@@ -110,10 +182,16 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { audioUrl, imageUrl } = await extractMediaUrls(parsed.toString());
+  const { audioUrl, imageUrl, score } = await extractAnswerPage(parsed.toString());
   if (!audioUrl || !imageUrl) {
     return NextResponse.json(
       { error: "Couldn't find the audio/image for that answer — the link may have expired" },
+      { status: 502 }
+    );
+  }
+  if (!score) {
+    return NextResponse.json(
+      { error: "Couldn't read the score breakdown off that page — it may not have finished grading yet" },
       { status: 502 }
     );
   }
@@ -128,5 +206,6 @@ export async function POST(req: NextRequest) {
     audioMimeType: audio.mimeType,
     imageBase64: image.base64,
     imageMimeType: image.mimeType,
+    score,
   });
 }
