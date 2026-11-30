@@ -1,0 +1,132 @@
+import { NextRequest, NextResponse } from "next/server";
+import chromium from "@sparticuz/chromium";
+import { chromium as playwrightChromium } from "playwright-core";
+
+// This launches a real headless Chromium subprocess, which needs the
+// Node runtime (the project's Next.js version makes that the only option
+// under cacheComponents, so there's no separate "runtime" export here).
+// maxDuration is a request, not a guarantee: the plan's own
+// function-timeout limit still applies.
+export const maxDuration = 60;
+
+// APEUni's answer pages are a client-side-rendered app: the HTML itself
+// carries no data, and even its own API returns an obfuscated blob that
+// only the page's own JS can decrypt — confirmed by fetching the raw page
+// (empty) and the raw API response (an opaque encoded string) directly,
+// before trying this. The only way to get the real audio/image URLs is to
+// actually run the page's JS in a real browser and watch what it loads,
+// which is what this does.
+const ALLOWED_HOSTS = new Set(["apeuni.com", "www.apeuni.com", "ptexj.com", "www.ptexj.com"]);
+
+// Matches the direct media URLs the page ends up loading once its own JS
+// decrypts the answer data — confirmed by watching real network traffic
+// for a real describe_images answer link (S3 for audio, CloudFront/OSS
+// for the image). Kept broad on extension/host rather than hardcoding the
+// exact buckets seen, since those are implementation details that could
+// change without notice.
+const AUDIO_URL_PATTERN = /\.(wav|mp3|m4a|aac|ogg)(\?|$)/i;
+const IMAGE_URL_PATTERN = /\.(jpg|jpeg|png|webp)(\?|$)/i;
+const MEDIA_HOST_PATTERN = /(amazonaws\.com|cloudfront\.net|aliyuncs\.com)$/i;
+
+function isValidApeuniAnswerUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (!ALLOWED_HOSTS.has(url.hostname)) return null;
+  if (!url.pathname.includes("/practice/answer_item")) return null;
+  if (url.searchParams.get("model") !== "describe_images") return null;
+  if (!url.searchParams.get("answer_id") || !url.searchParams.get("signature")) return null;
+  return url;
+}
+
+async function fetchAsBase64(url: string): Promise<{ base64: string; mimeType: string } | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    const mimeType = res.headers.get("content-type")?.split(";")[0] || guessMimeFromUrl(url);
+    return { base64: buf.toString("base64"), mimeType };
+  } catch {
+    return null;
+  }
+}
+
+function guessMimeFromUrl(url: string): string {
+  if (/\.wav(\?|$)/i.test(url)) return "audio/wav";
+  if (/\.mp3(\?|$)/i.test(url)) return "audio/mpeg";
+  if (/\.m4a(\?|$)/i.test(url)) return "audio/mp4";
+  if (/\.(jpg|jpeg)(\?|$)/i.test(url)) return "image/jpeg";
+  if (/\.png(\?|$)/i.test(url)) return "image/png";
+  if (/\.webp(\?|$)/i.test(url)) return "image/webp";
+  return "application/octet-stream";
+}
+
+/** Loads the APEUni answer page in a real headless browser and watches
+ * network traffic for the first audio and image URL it loads from a
+ * known media host — that's the page's own JS handing us the decrypted
+ * data, same as a human watching it in a real browser would see. */
+async function extractMediaUrls(pageUrl: string): Promise<{ audioUrl?: string; imageUrl?: string }> {
+  const browser = await playwrightChromium.launch({
+    args: chromium.args,
+    executablePath: await chromium.executablePath(),
+    headless: true,
+  });
+  try {
+    const page = await browser.newPage();
+    const found: { audioUrl?: string; imageUrl?: string } = {};
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (!MEDIA_HOST_PATTERN.test(new URL(url).hostname)) return;
+      if (!found.audioUrl && AUDIO_URL_PATTERN.test(url)) found.audioUrl = url;
+      if (!found.imageUrl && IMAGE_URL_PATTERN.test(url)) found.imageUrl = url;
+    });
+
+    await page.goto(pageUrl, { waitUntil: "networkidle", timeout: 25_000 }).catch(() => {});
+    // Give a little extra time in case the audio/image request fires just
+    // after networkidle (e.g. lazy-loaded just below the fold).
+    for (let i = 0; i < 10 && (!found.audioUrl || !found.imageUrl); i++) {
+      await page.waitForTimeout(500);
+    }
+    return found;
+  } finally {
+    await browser.close();
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const body = await req.json().catch(() => null);
+  const rawUrl = typeof body?.url === "string" ? body.url.trim() : "";
+  if (!rawUrl) return NextResponse.json({ error: "url is required" }, { status: 400 });
+
+  const parsed = isValidApeuniAnswerUrl(rawUrl);
+  if (!parsed) {
+    return NextResponse.json(
+      { error: "Not a recognized APEUni describe_images answer link" },
+      { status: 400 }
+    );
+  }
+
+  const { audioUrl, imageUrl } = await extractMediaUrls(parsed.toString());
+  if (!audioUrl || !imageUrl) {
+    return NextResponse.json(
+      { error: "Couldn't find the audio/image for that answer — the link may have expired" },
+      { status: 502 }
+    );
+  }
+
+  const [audio, image] = await Promise.all([fetchAsBase64(audioUrl), fetchAsBase64(imageUrl)]);
+  if (!audio || !image) {
+    return NextResponse.json({ error: "Found the media URLs but couldn't download them" }, { status: 502 });
+  }
+
+  return NextResponse.json({
+    audioBase64: audio.base64,
+    audioMimeType: audio.mimeType,
+    imageBase64: image.base64,
+    imageMimeType: image.mimeType,
+  });
+}

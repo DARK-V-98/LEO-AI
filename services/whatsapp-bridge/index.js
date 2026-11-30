@@ -1735,6 +1735,14 @@ const ESSAY_SCORE_PATTERN = /^\s*score\s+(?:this|my)(?:\s+essay)?\b\s*[:\-]?\s*(
 const ESSAY_PREDICTIONS_PATTERN = /^\s*(?:\S+\s+){0,5}predictions?\b(?:\s+(?:list|topics?))?/i;
 const ESSAY_PREDICTIONS_TOPIC = "writing.essay.predictions-2026";
 
+// Matches anywhere in the message (not anchored) since a student typically
+// just pastes the link, often with a short note before/after it — unlike
+// COURSE_ROSTER_PATTERN/ESSAY_PREDICTIONS_PATTERN this has no plausible
+// false-positive inside unrelated text, since the exact host+path+query
+// shape basically only occurs in a real APEUni link.
+const APEUNI_LINK_PATTERN =
+  /https?:\/\/(?:www\.)?(?:apeuni|ptexj)\.com\/\S*practice\/answer_item\?\S*model=describe_images\S*/i;
+
 function parseEssayScoreRequest(text) {
   const m = text.match(ESSAY_SCORE_PATTERN);
   if (!m) return null;
@@ -1869,6 +1877,28 @@ async function scoreSpeakingViaWebsite(payload) {
     throw new Error(body?.error || `Speaking scoring failed (HTTP ${res.status})`);
   }
   return res.json(); // { transcript, contentScore?, isCorrect?, pronunciationScore, fluencyScore, overallScore, feedback }
+}
+
+/** APEUni's answer pages are a client-side-rendered app whose own API
+ * returns an encrypted blob — only the page's own JS can decrypt it, so
+ * getting the real audio/image needs a real headless browser, which is
+ * exactly what the website's /api/apeuni-fetch route does (kept there,
+ * not here, so this bridge process doesn't carry a Chromium install
+ * alongside the WhatsApp connection it already has to keep alive). */
+async function fetchApeuniMedia(apeuniUrl) {
+  if (!WEB_BASE_URL) {
+    throw new Error("LEO_WEB_BASE_URL is not set");
+  }
+  const res = await fetch(`${WEB_BASE_URL}/api/apeuni-fetch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: apeuniUrl }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error || `Couldn't read that APEUni link (HTTP ${res.status})`);
+  }
+  return res.json(); // { audioBase64, audioMimeType, imageBase64, imageMimeType }
 }
 
 /** Step 1 of the speaking-scoring flow: resolves whatever reference
@@ -2718,6 +2748,17 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !essayScoreRequest
             ? ESSAY_PREDICTIONS_PATTERN.test(askText)
             : false;
+        const apeuniLinkMatch =
+          !rememberMatch &&
+          !whatRemember &&
+          !forgetMe &&
+          !enrollmentCommand &&
+          !pollMatch &&
+          !posterMatch &&
+          !essayScoreRequest &&
+          !essayPredictionsMatch
+            ? askText.match(APEUNI_LINK_PATTERN)
+            : null;
 
         // TEMPORARY broad diagnostic — logs the full dispatch state for
         // every message so a misrouted command can be identified directly
@@ -2736,7 +2777,8 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !posterMatch &&
-          !essayScoreRequest
+          !essayScoreRequest &&
+          !apeuniLinkMatch
             ? parseSpeakingTaskRequest(askText)
             : null;
         // Only treated as a revision request when there's actually a
@@ -2751,6 +2793,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !posterMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           getLastDocument(remoteJid)
             ? parseDocumentUpdateRequest(askText)
@@ -2763,6 +2806,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !posterMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction
             ? parseDocumentRequest(askText)
@@ -2774,6 +2818,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic
@@ -2786,6 +2831,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2799,6 +2845,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2813,6 +2860,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2828,6 +2876,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2844,6 +2893,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !enrollmentCommand &&
           !pollMatch &&
           !essayScoreRequest &&
+          !apeuniLinkMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -3121,6 +3171,106 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
             : "I don't have the predictions list saved yet — ask the developer to add it from the Brain page.";
           await sendAsMessages(activeSock, remoteJid, text);
           remember(remoteJid, "assistant", text);
+        } else if (apeuniLinkMatch) {
+          try {
+            if (!isScoringAllowed(senderJid, remoteJid, isGroup)) {
+              const text = isGroup
+                ? "Speaking practice scoring is only available inside a group marked as a class — ask the developer to turn it on for this group if it should be one."
+                : "Speaking practice scoring isn't set up for your number yet — ask the developer to add you as a student from the dashboard.";
+              await activeSock.sendMessage(remoteJid, { text });
+              remember(remoteJid, "assistant", text);
+            } else {
+              const person = await lookupPerson(senderJid);
+              if (!person) {
+                const text =
+                  "Haven't met you yet — what's your name, so I can keep your scores under it? Reply with your name, then send that link again.";
+                await activeSock.sendMessage(remoteJid, { text });
+                remember(remoteJid, "assistant", text);
+              } else {
+                await sendWorkingNotice(
+                  activeSock,
+                  remoteJid,
+                  "👀 Pulling up that Describe Image attempt — this can take a minute…"
+                );
+                const media = await fetchApeuniMedia(apeuniLinkMatch[0]);
+                const result = await scoreSpeakingViaWebsite({
+                  taskType: "describe_image",
+                  audioBase64: media.audioBase64,
+                  audioMimeType: media.audioMimeType,
+                  imageBase64: media.imageBase64,
+                  imageMimeType: media.imageMimeType,
+                });
+
+                await SPEAKING_SUBMISSIONS.add({
+                  studentJid: senderJid,
+                  studentName: person.name,
+                  groupJid: remoteJid,
+                  taskType: "describe_image",
+                  source: "apeuni",
+                  sourceUrl: apeuniLinkMatch[0],
+                  transcript: result.transcript,
+                  contentScore: result.contentScore ?? null,
+                  pronunciationScore: result.pronunciationScore,
+                  fluencyScore: result.fluencyScore,
+                  overallScore: result.overallScore,
+                  feedback: result.feedback,
+                  createdAt: Date.now(),
+                });
+                recentProgressCache.delete(senderJid);
+                await scheduleMessage({
+                  type: "checkin",
+                  targetJid: senderJid,
+                  targetLabel: person.name,
+                  message:
+                    `Hey — checking in on that Describe Image attempt from APEUni (scored ${Math.round(result.overallScore)}/90). ` +
+                    `Did you get a chance to practice it again, or want to try a different one?`,
+                  dueAt: Date.now() + CHECKIN_DELAY_MS,
+                  createdBy: "leo",
+                }).catch((err) => console.error("Failed to schedule APEUni check-in:", err));
+
+                // Voice feedback by design (not text) — this mirrors how a
+                // real lecturer here actually gives this specific kind of
+                // feedback: a short spoken voice note after watching the
+                // student's APEUni attempt, not a written breakdown.
+                const spokenText =
+                  `Hey — just went through your Describe Image attempt on APEUni. ` +
+                  `Overall you're around ${Math.round(result.overallScore)} out of 90. ${result.feedback}`;
+                const ogg = await synthesizeVoiceReply(spokenText).catch((err) => {
+                  console.error("APEUni voice feedback synthesis failed:", err);
+                  return null;
+                });
+                if (ogg) {
+                  await activeSock.sendMessage(senderJid, {
+                    audio: ogg,
+                    mimetype: "audio/ogg; codecs=opus",
+                    ptt: true,
+                  });
+                } else {
+                  await activeSock.sendMessage(senderJid, { text: spokenText });
+                }
+                remember(senderJid, "assistant", spokenText);
+
+                const ackText = `Scored — sent ${person.name} the feedback privately.`;
+                await activeSock.sendMessage(remoteJid, { text: ackText });
+                remember(remoteJid, "assistant", isGroup ? `LEO (to ${person.name}): ${ackText}` : ackText);
+
+                await db
+                  .collection("activity")
+                  .add({
+                    title: "Scored an APEUni Describe Image attempt",
+                    detail: `${person.name} — ${Math.round(result.overallScore)}/90`,
+                    type: "ok",
+                    createdAt: Date.now(),
+                  })
+                  .catch(() => {});
+              }
+            }
+          } catch (err) {
+            console.error("APEUni scoring failed:", err);
+            const errText = `Couldn't score that APEUni link — ${err.message || "try again shortly"}.`;
+            await activeSock.sendMessage(remoteJid, { text: errText }).catch(() => {});
+            remember(remoteJid, "assistant", errText);
+          }
         } else if (speakingTaskRequest) {
           try {
             if (!isScoringAllowed(senderJid, remoteJid, isGroup)) {
