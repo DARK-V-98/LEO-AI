@@ -2,6 +2,7 @@
 
 import { db, firebaseEnabled } from "./firebase";
 import { collection, deleteDoc, doc, onSnapshot, orderBy, query, setDoc, serverTimestamp } from "firebase/firestore";
+import { normalizeLkPhoneDigits } from "./phone";
 
 /**
  * WhatsApp admins: phone numbers granted admin-level actions on WhatsApp
@@ -22,12 +23,13 @@ export type WhatsAppAdmin = {
 
 const COLLECTION = "whatsappAdmins";
 
-/** Turns a plain phone number (with country code, digits only — e.g.
- * "94771234567") into the WhatsApp JID format the bridge actually
- * compares against. */
+/** Turns a plain phone number into the WhatsApp JID format the bridge
+ * actually compares against — normalizing a locally-typed Sri Lankan
+ * number (leading 0) into the international format WhatsApp's own JID
+ * always uses, the one real mistake that silently made an added admin
+ * never actually get recognized. */
 export function phoneToJid(phoneNumber: string): string {
-  const digits = phoneNumber.replace(/[^0-9]/g, "");
-  return `${digits}@s.whatsapp.net`;
+  return `${normalizeLkPhoneDigits(phoneNumber)}@s.whatsapp.net`;
 }
 
 export function subscribeWhatsAppAdmins(cb: (admins: WhatsAppAdmin[]) => void): () => void {
@@ -52,9 +54,10 @@ export function subscribeWhatsAppAdmins(cb: (admins: WhatsAppAdmin[]) => void): 
 
 export async function addWhatsAppAdmin(phoneNumber: string, label?: string) {
   if (!firebaseEnabled || !db) return;
-  const jid = phoneToJid(phoneNumber);
+  const digits = normalizeLkPhoneDigits(phoneNumber);
+  const jid = `${digits}@s.whatsapp.net`;
   await setDoc(doc(db, COLLECTION, jid), {
-    phoneNumber: phoneNumber.replace(/[^0-9]/g, ""),
+    phoneNumber: digits,
     label: label?.trim() || null,
     addedAt: serverTimestamp(),
   });

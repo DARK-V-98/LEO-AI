@@ -2,6 +2,7 @@
 
 import { db, firebaseEnabled } from "./firebase";
 import { collection, deleteDoc, doc, onSnapshot, orderBy, query, setDoc, serverTimestamp } from "firebase/firestore";
+import { normalizeLkPhoneDigits } from "./phone";
 
 /**
  * Students — the closed-classroom allowlist. Only a phone number in here
@@ -37,7 +38,7 @@ export function subscribeStudents(cb: (students: Student[]) => void): () => void
 
 export async function addStudent(phoneNumber: string, name?: string, expiresAt?: number | null) {
   if (!firebaseEnabled || !db) return;
-  const digits = phoneNumber.replace(/[^0-9]/g, "");
+  const digits = normalizeLkPhoneDigits(phoneNumber);
   await setDoc(doc(db, COLLECTION, digits), {
     phoneNumber: digits,
     name: name?.trim() || null,

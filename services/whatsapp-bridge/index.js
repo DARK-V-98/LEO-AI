@@ -676,7 +676,12 @@ const adminJids = new Set();
 WHATSAPP_ADMINS.onSnapshot(
   (snap) => {
     adminJids.clear();
-    snap.docs.forEach((d) => adminJids.add(d.id));
+    // Reapply the same Sri Lankan leading-0 correction phoneToJid() does
+    // for students (see normalizeLkPhoneDigits, defined further down but
+    // hoisted) — whatsappAdmins bakes the full JID as its own doc id, so
+    // an admin added before this fix stays silently unrecognized unless
+    // this doc id is corrected here too, not just at add-time.
+    snap.docs.forEach((d) => adminJids.add(`${normalizeLkPhoneDigits(d.id)}@s.whatsapp.net`));
   },
   (err) => console.error("Failed to watch whatsappAdmins:", err)
 );
@@ -2343,9 +2348,31 @@ function parseReminder(text) {
 // so the two never collide.
 const NUMBERS_REMINDER_PATTERN = /^\s*remind\s+((?:\+?\d[\d\s-]{6,}\d)(?:\s*,\s*\+?\d[\d\s-]{6,}\d)*)\s+(.*)$/i;
 
+// The one real, recurring mistake that silently makes an added student
+// or admin never actually get recognized: a Sri Lankan number typed the
+// way you'd naturally dial it locally — a leading 0 (e.g.
+// "0766914650") — instead of the international format WhatsApp's own
+// JID always carries (e.g. "94766914650"). These are genuinely
+// different digit strings, not just different formatting of the same
+// number, so stripping spaces/dashes/+ alone (all phoneToJid used to
+// do) never closed this gap. Re-applied here (not just where a number
+// is first added in the dashboard) so an already-stored bad entry
+// self-heals the moment this deploys, with no data migration needed —
+// only `students` benefits from that self-healing, since its doc id is
+// the raw digits re-converted to a JID on every read; `whatsappAdmins`
+// bakes the full (possibly already-wrong) JID directly as its doc id,
+// so isWhatsAppAdmin() below reapplies this same correction to those
+// doc ids too, for the same self-healing effect.
+function normalizeLkPhoneDigits(raw) {
+  const digits = raw.replace(/[^0-9]/g, "");
+  if (digits.length === 10 && digits.startsWith("0")) {
+    return "94" + digits.slice(1);
+  }
+  return digits;
+}
+
 function phoneToJid(phone) {
-  const digits = phone.replace(/[^0-9]/g, "");
-  return `${digits}@s.whatsapp.net`;
+  return `${normalizeLkPhoneDigits(phone)}@s.whatsapp.net`;
 }
 
 function parseNumbersReminder(text) {
