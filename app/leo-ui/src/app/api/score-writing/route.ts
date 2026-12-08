@@ -3,6 +3,7 @@ import {
   scoreWriting,
   PTE_WRITE_ESSAY_RUBRIC,
   PTE_SUMMARIZE_WRITTEN_TEXT_RUBRIC,
+  WRITING_RUBRIC_NOTES,
   type Rubric,
 } from "@/lib/llmRouter";
 
@@ -29,7 +30,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const result = await scoreWriting(text, rubric, topic);
+  const result = await scoreWriting(text, rubric, topic, WRITING_RUBRIC_NOTES[rubric.id]);
   if (!result) {
     return NextResponse.json({ error: "Writing scoring failed or is unavailable" }, { status: 502 });
   }

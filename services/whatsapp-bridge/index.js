@@ -2030,13 +2030,18 @@ async function handleSpeakingResponse(activeSock, remoteJid, senderJid, pending,
       dueAt: Date.now() + CHECKIN_DELAY_MS,
       createdBy: "leo",
     }).catch((err) => console.error("Failed to schedule speaking check-in:", err));
+    // Read Aloud never gets a content line at all (the rulebook: "Never
+    // mark content in Read Aloud") — result.contentScore is genuinely
+    // absent for it now, same as answer_short_question's isCorrect case.
     const contentLine =
       pending.taskType === "answer_short_question"
-        ? `Correct: ${result.isCorrect ? "Yes" : "No"}`
-        : `Content: ${Math.round(result.contentScore)}/90`;
+        ? `Correct: ${result.isCorrect ? "Yes" : "No"}\n`
+        : pending.taskType === "read_aloud"
+          ? ""
+          : `Content: ${Math.round(result.contentScore)}/90\n`;
     const dmText =
       `${label} score: ${Math.round(result.overallScore)}/90\n\n` +
-      `${contentLine}\n` +
+      `${contentLine}` +
       `Pronunciation: ${Math.round(result.pronunciationScore)}/90\n` +
       `Fluency: ${Math.round(result.fluencyScore)}/90\n\n` +
       `Transcript: "${result.transcript}"\n\n` +
