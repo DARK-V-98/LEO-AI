@@ -798,28 +798,11 @@ const EXPIRY_NOTICE_TEXT =
 async function isAuthorizedSender(activeSock, senderJid, remoteJid, isGroup) {
   if (isWhatsAppAdmin(senderJid)) return true;
   if (isGroup) {
-    const allowed = isClassGroup(remoteJid);
-    if (!allowed) {
-      // TEMPORARY diagnostic — see matching comment below for the DM case.
-      console.log(
-        `[auth] Ignored group message from senderJid="${senderJid}" in remoteJid="${remoteJid}" ` +
-          `(not a recognized admin, and this group isn't in classGroups). ` +
-          `Known admin JIDs: [${[...adminJids].join(", ")}]. Known classGroup JIDs: [${[...classGroupJids.keys()].join(", ")}].`
-      );
-    }
-    return allowed;
+    return isClassGroup(remoteJid);
   }
 
   const student = studentsByJid.get(senderJid);
   if (!student) {
-    // TEMPORARY diagnostic — remove once the access-gate JID-format issue
-    // is confirmed/resolved. Logs exactly what WhatsApp actually sent as
-    // the sender's JID, and the known admin/student JIDs, so a mismatch
-    // (e.g. @lid vs @s.whatsapp.net) is visible instead of silent.
-    console.log(
-      `[auth] Ignored DM from unrecognized senderJid="${senderJid}" (remoteJid="${remoteJid}"). ` +
-        `Known admin JIDs: [${[...adminJids].join(", ")}]. Known student JIDs: [${[...studentsByJid.keys()].join(", ")}].`
-    );
     return false;
   }
   if (!student.expiresAt || student.expiresAt > Date.now()) return true;
@@ -842,18 +825,7 @@ async function isAuthorizedSender(activeSock, senderJid, remoteJid, isGroup) {
  * the group case; kept as one function so the two conditions can't drift
  * apart from each other). */
 function isScoringAllowed(senderJid, remoteJid, isGroup) {
-  const allowed = isGroup ? isClassGroup(remoteJid) : studentsByJid.has(senderJid);
-  if (!allowed) {
-    // TEMPORARY diagnostic — same pattern as the auth-gate ones above,
-    // remove once confirmed. Reveals whether this is a JID-format
-    // mismatch between what's stored in `students` and what WhatsApp
-    // actually reports for this sender.
-    console.log(
-      `[scoring] Denied for senderJid="${senderJid}" in remoteJid="${remoteJid}" (isGroup=${isGroup}). ` +
-        `Known student JIDs: [${[...studentsByJid.keys()].join(", ")}]. Known classGroup JIDs: [${[...classGroupJids.keys()].join(", ")}].`
-    );
-  }
-  return allowed;
+  return isGroup ? isClassGroup(remoteJid) : studentsByJid.has(senderJid);
 }
 
 const AUTH_DIR = process.env.AUTH_DIR || "./auth_info";
@@ -2868,16 +2840,6 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
             ? CHECK_VOICE_PATTERN.test(askText)
             : false;
 
-        // TEMPORARY broad diagnostic — logs the full dispatch state for
-        // every message so a misrouted command can be identified directly
-        // instead of guessing. Remove once the admin-access-message issue
-        // is confirmed/resolved.
-        console.log(
-          `[dispatch] senderJid="${senderJid}" remoteJid="${remoteJid}" isGroup=${isGroup} ` +
-            `isWhatsAppAdmin=${isWhatsAppAdmin(senderJid)} isClassGroup=${isClassGroup(remoteJid)} ` +
-            `isStudent=${studentsByJid.has(senderJid)} askText=${JSON.stringify(askText.slice(0, 80))} ` +
-            `enrollmentCommand=${JSON.stringify(enrollmentCommand)} essayScoreRequest=${JSON.stringify(essayScoreRequest)}`
-        );
         const speakingTaskRequest =
           !rememberMatch &&
           !whatRemember &&

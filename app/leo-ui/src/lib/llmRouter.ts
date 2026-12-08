@@ -79,6 +79,10 @@ class ConcurrencyLimiter {
 const geminiLimiter = new ConcurrencyLimiter(Number(process.env.GEMINI_MAX_CONCURRENT ?? 6));
 const openRouterLimiter = new ConcurrencyLimiter(Number(process.env.OPENROUTER_MAX_CONCURRENT ?? 6));
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function geminiFetch(url: string, init: RequestInit): Promise<Response> {
   return geminiLimiter.run(() => fetch(url, init));
 }
@@ -490,6 +494,65 @@ export async function scoreWriting(
       continue;
     }
   }
+
+  // Every Gemini model failed (an outage, not just one model being
+  // overloaded) — try the same free OpenRouter models normal chat falls
+  // back to, rather than failing outright. Text-only, so this is a real
+  // fallback (unlike speaking/image scoring below, where free OpenRouter
+  // models don't reliably handle audio/vision at all) — essay and
+  // summarize-written-text scoring no longer go completely dark just
+  // because Gemini is down.
+  return (await tryOpenRouterForWritingScore(systemPrompt, prompt, rubric)) ?? null;
+}
+
+async function tryOpenRouterForWritingScore(
+  systemPrompt: string,
+  userPrompt: string,
+  rubric: Rubric
+): Promise<WritingScore | null> {
+  const key = process.env.OPENROUTER_API_KEY;
+  if (!key) return null;
+
+  const messages: ChatMessage[] = [
+    {
+      role: "system",
+      content: `${systemPrompt}\n\nRespond with ONLY a single JSON object with exactly these fields, no other text: ${rubric.criteria
+        .map((c) => c.key)
+        .concat(["overallScore", "feedback"])
+        .join(", ")}.`,
+    },
+    { role: "user", content: userPrompt },
+  ];
+
+  for (const model of OPENROUTER_MODELS) {
+    try {
+      const res = await openRouterLimiter.run(() =>
+        fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://leo-ai.smartlabs",
+            "X-Title": "LEO AI",
+          },
+          body: JSON.stringify({ model, messages, temperature: 0.3, response_format: { type: "json_object" } }),
+        })
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (!text) continue;
+      // A free model may still wrap the JSON in prose/markdown despite
+      // the instruction — pull out the first {...} block defensively
+      // rather than requiring a perfectly clean response.
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) continue;
+      const parsed = JSON.parse(jsonMatch[0]);
+      return clampWritingScore(rubric, parsed);
+    } catch {
+      continue;
+    }
+  }
   return null;
 }
 
@@ -824,34 +887,44 @@ export async function scoreSpeaking(input: SpeakingScoreInput): Promise<Speaking
   parts.push({ inlineData: { mimeType: input.audioMimeType, data: input.audioBase64 } });
   parts.push({ text: prompt });
 
-  for (const model of SPEAKING_SCORE_MODELS) {
-    if (!withinGeminiBudget()) return null;
-    try {
-      recordGeminiCall();
-      const res = await geminiFetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts }],
-            generationConfig: { responseMimeType: "application/json", responseSchema: schema },
-          }),
-        }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.find(
-        (p: { text?: string }) => typeof p.text === "string"
-      )?.text;
-      if (!text) continue;
-      const parsed = JSON.parse(text);
-      return clampSpeakingScore(parsed, hasContentScore);
-    } catch {
-      continue;
+  async function attempt(): Promise<SpeakingScoreResult | null> {
+    for (const model of SPEAKING_SCORE_MODELS) {
+      if (!withinGeminiBudget()) return null;
+      try {
+        recordGeminiCall();
+        const res = await geminiFetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts }],
+              generationConfig: { responseMimeType: "application/json", responseSchema: schema },
+            }),
+          }
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.find(
+          (p: { text?: string }) => typeof p.text === "string"
+        )?.text;
+        if (!text) continue;
+        const parsed = JSON.parse(text);
+        return clampSpeakingScore(parsed, hasContentScore);
+      } catch {
+        continue;
+      }
     }
+    return null;
   }
-  return null;
+
+  // Audio/image scoring has no cross-provider fallback (free OpenRouter
+  // models don't reliably handle audio/vision), so the one real
+  // resilience improvement available here is a single retry of the
+  // whole model list after a short pause — recovers from a transient
+  // full-provider blip (a brief outage/rate-limit spike) without
+  // needing a different provider.
+  return (await attempt()) ?? (await delay(2000).then(attempt));
 }
 
 export type ApeuniReviewScore = {
@@ -903,40 +976,47 @@ export async function generateApeuniReview(
     "no markdown. Don't restate the score numbers themselves (those are delivered separately) — " +
     "just the specific commentary. About 130-180 words.";
 
-  for (const model of APEUNI_REVIEW_MODELS) {
-    if (!withinGeminiBudget()) return null;
-    try {
-      recordGeminiCall();
-      const res = await geminiFetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  { inlineData: { mimeType: imageMimeType, data: imageBase64 } },
-                  { inlineData: { mimeType: audioMimeType, data: audioBase64 } },
-                  { text: prompt },
-                ],
-              },
-            ],
-          }),
-        }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.find(
-        (p: { text?: string }) => typeof p.text === "string"
-      )?.text;
-      if (text?.trim()) return text.trim();
-    } catch {
-      continue;
+  async function attempt(): Promise<string | null> {
+    for (const model of APEUNI_REVIEW_MODELS) {
+      if (!withinGeminiBudget()) return null;
+      try {
+        recordGeminiCall();
+        const res = await geminiFetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    { inlineData: { mimeType: imageMimeType, data: imageBase64 } },
+                    { inlineData: { mimeType: audioMimeType, data: audioBase64 } },
+                    { text: prompt },
+                  ],
+                },
+              ],
+            }),
+          }
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.find(
+          (p: { text?: string }) => typeof p.text === "string"
+        )?.text;
+        if (text?.trim()) return text.trim();
+      } catch {
+        continue;
+      }
     }
+    return null;
   }
-  return null;
+
+  // Same reasoning as scoreSpeaking's retry: no cross-provider fallback
+  // exists for audio+image, so one retry after a short pause is the real
+  // resilience available here.
+  return (await attempt()) ?? (await delay(2000).then(attempt));
 }
 
 /** A free-standing "check my voice" command — a student sends a voice
@@ -969,36 +1049,43 @@ export async function assessVoiceRecording(
     "written report: flowing sentences, no numbered list, no headers, no markdown. About 130-180 " +
     "words.";
 
-  for (const model of APEUNI_REVIEW_MODELS) {
-    if (!withinGeminiBudget()) return null;
-    try {
-      recordGeminiCall();
-      const res = await geminiFetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [
-              {
-                role: "user",
-                parts: [{ inlineData: { mimeType: audioMimeType, data: audioBase64 } }, { text: prompt }],
-              },
-            ],
-          }),
-        }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.find(
-        (p: { text?: string }) => typeof p.text === "string"
-      )?.text;
-      if (text?.trim()) return text.trim();
-    } catch {
-      continue;
+  async function attempt(): Promise<string | null> {
+    for (const model of APEUNI_REVIEW_MODELS) {
+      if (!withinGeminiBudget()) return null;
+      try {
+        recordGeminiCall();
+        const res = await geminiFetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: "user",
+                  parts: [{ inlineData: { mimeType: audioMimeType, data: audioBase64 } }, { text: prompt }],
+                },
+              ],
+            }),
+          }
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.find(
+          (p: { text?: string }) => typeof p.text === "string"
+        )?.text;
+        if (text?.trim()) return text.trim();
+      } catch {
+        continue;
+      }
     }
+    return null;
   }
-  return null;
+
+  // Same reasoning as scoreSpeaking's retry: no cross-provider fallback
+  // exists for audio, so one retry after a short pause is the real
+  // resilience available here.
+  return (await attempt()) ?? (await delay(2000).then(attempt));
 }
 
 const SYSTEM_PROMPT =
