@@ -1337,7 +1337,8 @@ function helpTextFor(jid, remoteJid) {
       'This group is a class:',
       '• "score this essay: <text>", a photo of a handwritten essay captioned "score this essay", or replying "score this essay" to one you already sent — scored and DMed to you.',
       '• "score this read aloud/repeat sentence/retell lecture/respond to a situation/summarize discussion/describe image: <text if needed>" — I\'ll ask for a voice note next, then score it and DM you.',
-      '• "score this answer question: <question> | <expected answer>" — same, for Answer Short Question.'
+      '• "score this answer question: <question> | <expected answer>" — same, for Answer Short Question.',
+      '• "check my voice" (or "check my recording"/"check my pronunciation") — send a voice note with no fixed task, and I\'ll tell you how it actually sounds: pronunciation, pacing, whether it\'s natural or flat/robotic.'
     );
   }
   lines.push("", "In the company group, say “Leo” so I know you're talking to me.");
@@ -1832,6 +1833,14 @@ const SPEAKING_TASK_DISPLAY_LABELS = {
   describe_image: "Describe Image",
 };
 
+// "check my voice" — unlike every other speaking command above, this
+// has no task type or reference text attached at all: a student just
+// wants to know how their spoken English sounds right now, not have a
+// specific PTE task scored. Kept as its own simple trigger rather than
+// folded into parseSpeakingTaskRequest, since there's nothing to parse
+// out of it beyond "yes, this is that command."
+const CHECK_VOICE_PATTERN = /^\s*check\s+my\s+(?:voice|recording|pronunciation)\b.*$/i;
+
 function parseSpeakingTaskRequest(text) {
   const m = text.match(SPEAKING_TASK_PATTERN);
   if (!m) return null;
@@ -1882,6 +1891,28 @@ async function scoreSpeakingViaWebsite(payload) {
     throw new Error(body?.error || `Speaking scoring failed (HTTP ${res.status})`);
   }
   return res.json(); // { transcript, contentScore?, isCorrect?, pronunciationScore, fluencyScore, overallScore, feedback }
+}
+
+/** "check my voice" — a student sends a voice note with no fixed task
+ * behind it at all, just to know how their spoken English sounds right
+ * now. No content/reference to score against, so this is a pure
+ * delivery assessment (pronunciation, pacing, natural vs. robotic
+ * intonation) rather than a numbered score. */
+async function assessVoiceRecordingViaWebsite(audioBase64, audioMimeType) {
+  if (!WEB_BASE_URL) {
+    throw new Error("LEO_WEB_BASE_URL is not set");
+  }
+  const res = await fetch(`${WEB_BASE_URL}/api/voice-check`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ audioBase64, audioMimeType }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error || `Voice assessment failed (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  return data.review; // string
 }
 
 /** APEUni's answer pages are a client-side-rendered app whose own API
@@ -1955,6 +1986,39 @@ async function handleSpeakingResponse(activeSock, remoteJid, senderJid, pending,
   }
 
   clearPendingSpeaking(remoteJid, senderJid);
+
+  if (pending.taskType === "voice_check") {
+    await sendWorkingNotice(activeSock, remoteJid, "🎤 Listening to that — this can take a minute…");
+    try {
+      const review = await assessVoiceRecordingViaWebsite(attachment.data, attachment.mimeType);
+      const ogg = await synthesizeVoiceReply(review).catch((err) => {
+        console.error("Voice-check reply synthesis failed:", err);
+        return null;
+      });
+      if (ogg) {
+        await activeSock.sendMessage(remoteJid, { audio: ogg, mimetype: "audio/ogg; codecs=opus", ptt: true });
+      } else {
+        await activeSock.sendMessage(remoteJid, { text: review });
+      }
+      remember(remoteJid, "assistant", review);
+      await db
+        .collection("activity")
+        .add({
+          title: "Checked a student's voice recording",
+          detail: person.name,
+          type: "ok",
+          createdAt: Date.now(),
+        })
+        .catch(() => {});
+    } catch (err) {
+      console.error("Voice check failed:", err);
+      const errText = `Couldn't check that recording — ${err.message || "try again shortly"}.`;
+      await activeSock.sendMessage(remoteJid, { text: errText }).catch(() => {});
+      remember(remoteJid, "assistant", errText);
+    }
+    return true;
+  }
+
   await sendWorkingNotice(activeSock, remoteJid, "🎤 Listening and scoring that — this can take a minute…");
   try {
     const result = await scoreSpeakingViaWebsite({
@@ -2791,6 +2855,18 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !essayPredictionsMatch
             ? askText.match(APEUNI_LINK_PATTERN)
             : null;
+        const checkVoiceMatch =
+          !rememberMatch &&
+          !whatRemember &&
+          !forgetMe &&
+          !enrollmentCommand &&
+          !pollMatch &&
+          !posterMatch &&
+          !essayScoreRequest &&
+          !essayPredictionsMatch &&
+          !apeuniLinkMatch
+            ? CHECK_VOICE_PATTERN.test(askText)
+            : false;
 
         // TEMPORARY broad diagnostic — logs the full dispatch state for
         // every message so a misrouted command can be identified directly
@@ -2810,7 +2886,8 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !posterMatch &&
           !essayScoreRequest &&
-          !apeuniLinkMatch
+          !apeuniLinkMatch &&
+          !checkVoiceMatch
             ? parseSpeakingTaskRequest(askText)
             : null;
         // Only treated as a revision request when there's actually a
@@ -2826,6 +2903,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !posterMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           getLastDocument(remoteJid)
             ? parseDocumentUpdateRequest(askText)
@@ -2839,6 +2917,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !posterMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction
             ? parseDocumentRequest(askText)
@@ -2851,6 +2930,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic
@@ -2864,6 +2944,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2878,6 +2959,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2893,6 +2975,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2909,6 +2992,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -2926,6 +3010,7 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
           !pollMatch &&
           !essayScoreRequest &&
           !apeuniLinkMatch &&
+          !checkVoiceMatch &&
           !speakingTaskRequest &&
           !documentUpdateInstruction &&
           !documentTopic &&
@@ -3329,6 +3414,19 @@ async function processTurn(activeSock, { remoteJid, senderJid, isGroup, askText,
             const errText = `Couldn't score that APEUni link — ${err.message || "try again shortly"}.`;
             await activeSock.sendMessage(remoteJid, { text: errText }).catch(() => {});
             remember(remoteJid, "assistant", errText);
+          }
+        } else if (checkVoiceMatch) {
+          if (!isScoringAllowed(senderJid, remoteJid, isGroup)) {
+            const text = isGroup
+              ? "Speaking practice scoring is only available inside a group marked as a class — ask the developer to turn it on for this group if it should be one."
+              : "Speaking practice scoring isn't set up for your number yet — ask the developer to add you as a student from the dashboard.";
+            await activeSock.sendMessage(remoteJid, { text });
+            remember(remoteJid, "assistant", text);
+          } else {
+            setPendingSpeaking(remoteJid, senderJid, { taskType: "voice_check" });
+            const text = "Got it — now send a voice note and I'll tell you how it sounds (within 10 minutes).";
+            await activeSock.sendMessage(remoteJid, { text });
+            remember(remoteJid, "assistant", text);
           }
         } else if (speakingTaskRequest) {
           try {

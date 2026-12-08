@@ -892,13 +892,16 @@ export async function generateApeuniReview(
     "Your only job is to explain WHY those scores are what they are, the way a real PTE trainer " +
     "talks a student through their own recording: listen to the audio and look at the image, then " +
     "give specific, concrete observations — what details from the image the response actually " +
-    "covered well or missed, any specific words or sounds that were mispronounced or unclear if you " +
-    "can hear them, specific moments of hesitation/pausing/rushing that hurt fluency, and 1-2 " +
-    "concrete things to actually do differently next time (not vague advice like 'practice more'). " +
+    "covered well or missed; any specific words or sounds that were mispronounced or unclear if you " +
+    "can hear them; specific moments of hesitation/pausing/rushing that hurt fluency (name roughly " +
+    "where in the response, e.g. 'right after you mentioned the lowest value'); and whether the " +
+    "delivery sounds natural and expressive or flat/monotone/robotic — stress, intonation, and " +
+    "rhythm, not just individual word pronunciation. Then give 1-2 concrete things to actually do " +
+    "differently next time (not vague advice like 'practice more'). " +
     "Write it as natural spoken English — the way a person actually talks out loud to someone " +
     "sitting next to them, not a written report: flowing sentences, no numbered list, no headers, " +
     "no markdown. Don't restate the score numbers themselves (those are delivered separately) — " +
-    "just the specific commentary. About 100-150 words.";
+    "just the specific commentary. About 130-180 words.";
 
   for (const model of APEUNI_REVIEW_MODELS) {
     if (!withinGeminiBudget()) return null;
@@ -918,6 +921,68 @@ export async function generateApeuniReview(
                   { inlineData: { mimeType: audioMimeType, data: audioBase64 } },
                   { text: prompt },
                 ],
+              },
+            ],
+          }),
+        }
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.find(
+        (p: { text?: string }) => typeof p.text === "string"
+      )?.text;
+      if (text?.trim()) return text.trim();
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** A free-standing "check my voice" command — a student sends a voice
+ * note with no fixed task, reference text, or image behind it at all
+ * (unlike every other speaking-scoring path here, which needs one of
+ * those to grade content against). There's nothing to score for content
+ * accuracy, so this is purely a spoken-delivery assessment: clarity,
+ * specific mispronounced sounds, pacing/hesitation, and whether it
+ * sounds natural or flat/monotone/robotic — the same dimensions
+ * generateApeuniReview covers, just without a content dimension or a
+ * pre-decided score to anchor to. Returns null on any failure (no key,
+ * no budget, every model unreachable) rather than a generic placeholder. */
+export async function assessVoiceRecording(
+  audioBase64: string,
+  audioMimeType: string
+): Promise<string | null> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key || !audioBase64.trim()) return null;
+
+  const prompt =
+    "You're an experienced PTE/English speaking coach. A student has sent you a voice recording " +
+    "with no fixed task or script behind it — they just want to know how their spoken English " +
+    "sounds right now. Listen to it and give a real, specific assessment: pronunciation clarity " +
+    "(name any specific words or sounds that were unclear or mispronounced, if you can hear them), " +
+    "fluency and pacing (specific moments of hesitation, pausing, or rushing — say roughly where in " +
+    "the recording), and whether the delivery sounds natural and expressive or flat/monotone/robotic " +
+    "— stress, intonation, and rhythm, not just individual words. Then give 2-3 concrete things to " +
+    "actually do differently (not vague advice like 'practice more'). Write it as natural spoken " +
+    "English — the way a person actually talks out loud to someone sitting next to them, not a " +
+    "written report: flowing sentences, no numbered list, no headers, no markdown. About 130-180 " +
+    "words.";
+
+  for (const model of APEUNI_REVIEW_MODELS) {
+    if (!withinGeminiBudget()) return null;
+    try {
+      recordGeminiCall();
+      const res = await geminiFetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [{ inlineData: { mimeType: audioMimeType, data: audioBase64 } }, { text: prompt }],
               },
             ],
           }),

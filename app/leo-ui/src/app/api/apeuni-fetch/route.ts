@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import chromium from "@sparticuz/chromium";
 import { chromium as playwrightChromium } from "playwright-core";
-import { generateApeuniReview } from "@/lib/llmRouter";
+import { generateApeuniReview, scoreSpeaking } from "@/lib/llmRouter";
 
 // This launches a real headless Chromium subprocess, which needs the
 // Node runtime (the project's Next.js version makes that the only option
@@ -82,16 +82,18 @@ function parseFraction(text: string | null): { value: number; max: number } | nu
 }
 
 /** Reads the score breakdown and transcript APEUni's OWN AI scoring
- * engine already computed and displays on the page — this is the
- * authoritative score (what the site calls its "DI S-ASIA V3" model),
- * not something to independently re-guess by re-scoring the raw audio
- * through a different engine, which only risks disagreeing with the
- * number the student (and their real lecturer) already sees on screen.
- * data-row-key is Ant Design's own stable row identifier (content/
- * pronunciation/fluency) — independent of display language, unlike the
- * visible English labels. span[type] selects exactly the per-word
- * transcript spans, independent of the styled-components class hashes
- * (which can change on APEUni's own next deploy). */
+ * engine computed and displays on the page. NOT used as the score LEO
+ * reports anymore (an earlier version of this trusted it as
+ * authoritative; the call now is to always use our own engine's score
+ * instead, by explicit decision, even where it disagrees with APEUni's
+ * own number) — kept around only because the transcript text is a handy
+ * sanity check, and failing to read it should never block the real
+ * scoring path below. data-row-key is Ant Design's own stable row
+ * identifier (content/pronunciation/fluency) — independent of display
+ * language, unlike the visible English labels. span[type] selects
+ * exactly the per-word transcript spans, independent of the
+ * styled-components class hashes (which can change on APEUni's own next
+ * deploy). */
 async function extractAnswerData(
   page: import("playwright-core").Page
 ): Promise<ApeuniScore | null> {
@@ -183,16 +185,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { audioUrl, imageUrl, score } = await extractAnswerPage(parsed.toString());
+  // Not awaited for its result below — see the comment on
+  // extractAnswerData: this is debug-only now, never blocks scoring.
+  const { audioUrl, imageUrl } = await extractAnswerPage(parsed.toString());
   if (!audioUrl || !imageUrl) {
     return NextResponse.json(
       { error: "Couldn't find the audio/image for that answer — the link may have expired" },
-      { status: 502 }
-    );
-  }
-  if (!score) {
-    return NextResponse.json(
-      { error: "Couldn't read the score breakdown off that page — it may not have finished grading yet" },
       { status: 502 }
     );
   }
@@ -202,10 +200,33 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Found the media URLs but couldn't download them" }, { status: 502 });
   }
 
+  // Our own engine scores it — by explicit decision, this is what LEO
+  // reports, not whatever APEUni's own page showed, even where the two
+  // disagree.
+  const result = await scoreSpeaking({
+    taskType: "describe_image",
+    audioBase64: audio.base64,
+    audioMimeType: audio.mimeType,
+    imageBase64: image.base64,
+    imageMimeType: image.mimeType,
+  });
+  if (!result) {
+    return NextResponse.json({ error: "Speaking scoring failed or is unavailable" }, { status: 502 });
+  }
+  const score = {
+    contentScore: result.contentScore ?? 0,
+    contentMax: 90,
+    pronunciationScore: result.pronunciationScore,
+    fluencyScore: result.fluencyScore,
+    overallScore: result.overallScore,
+    transcript: result.transcript,
+  };
+
   // A real, specific critique (not just the score) — what the response
   // covered or missed from the image, audible pronunciation/fluency
-  // issues, concrete fixes — generated from the actual audio+image with
-  // the real score given as fixed context so it only explains that
+  // issues (pauses/hesitations, mispronounced sounds, flat "robotic"
+  // delivery), concrete fixes — generated from the actual audio+image
+  // with our own score given as fixed context so it only explains that
   // score rather than inventing its own. Best-effort: a null review
   // still ships the real score and media rather than failing the whole
   // request over the one non-essential part.
