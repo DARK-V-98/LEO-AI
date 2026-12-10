@@ -107,6 +107,20 @@ export async function generateSpeech(text: string): Promise<SpeechResult | null>
   if (!key || !text.trim()) return null;
   if (!withinGeminiBudget()) return null;
 
+  // Feedback text routinely quotes the student's exact words (the rulebook
+  // requires it) — the TTS model reads quoted text as a cue to switch to a
+  // different "character" voice for it, which is what was surfacing as a
+  // female voice on the opening part of some voice notes even with
+  // voiceName pinned to "Puck". A leading style instruction (not itself
+  // spoken — this is how Gemini TTS's style-control is meant to be used)
+  // pins it to one single male voice for the whole thing, quotes included.
+  const styledText =
+    "Say the following in one single, continuous, natural male voice from " +
+    "start to finish — never switch voice, speaker, or gender partway " +
+    "through, including for any words in quotation marks; it's all the " +
+    "same person speaking the whole time:\n\n" +
+    text;
+
   try {
     recordGeminiCall();
     const res = await geminiFetch(
@@ -115,7 +129,7 @@ export async function generateSpeech(text: string): Promise<SpeechResult | null>
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: [{ parts: [{ text }] }],
+          contents: [{ parts: [{ text: styledText }] }],
           generationConfig: {
             responseModalities: ["AUDIO"],
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE_NAME } } },
