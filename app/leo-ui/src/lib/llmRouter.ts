@@ -429,6 +429,17 @@ export type WritingScore = Record<string, number> & { overallScore: number; feed
 const FEEDBACK_FORMAT_NOTE =
   "How to write the 'feedback' field — follow this exactly, it's SmartLabs' " +
   "actual rulebook for how Leo gives feedback, not a style suggestion:\n\n" +
+  "ACCURACY OVER NICENESS: your job is to catch every real error, not to make the student feel " +
+  "good. Do not soften, skip, or silently drop an error just because listing it would make the " +
+  "feedback feel harsh or long — a missed error is a failure, not a kindness. Before you write " +
+  "'feedback', first fill in 'errorsFound' with EVERY concrete error you noticed (grammar, " +
+  "spelling, pronunciation, content gaps, missing/changed meaning — whatever applies to this " +
+  "task) as one entry per error, each in the form \"the student's exact words\" → corrected " +
+  "version. List all of them, not just the 2-3 easiest to explain — if there are ten real " +
+  "errors, 'errorsFound' has ten entries. Then write 'feedback' by actually using that full " +
+  "list (per rule 3 below, you still only give max 3 PRIORITY fixes with full explanation in " +
+  "the main feedback, then list the rest briefly) — never invent or pad 'errorsFound' with " +
+  "something that isn't a real, specific error you found in THIS response.\n\n" +
   "VOICE — this is Leo talking, not an exam report: write the whole 'feedback' " +
   "field the way Leo actually talks to his students — contractions, short " +
   "direct sentences, like he's texting a student he knows, not a formal " +
@@ -506,14 +517,17 @@ function writingSystemPrompt(rubric: Rubric, extraNotes?: string): string {
 /** Builds the JSON response schema for a given rubric: one NUMBER property
  * per criterion key, plus overallScore and feedback, all required. */
 function writingScoreSchema(rubric: Rubric) {
-  const properties: Record<string, { type: string }> = {};
+  const properties: Record<string, { type: string; items?: { type: string } }> = {};
   for (const c of rubric.criteria) properties[c.key] = { type: "NUMBER" };
   properties.overallScore = { type: "NUMBER" };
+  properties.errorsFound = { type: "ARRAY", items: { type: "STRING" } };
   properties.feedback = { type: "STRING" };
+  const propertyOrdering = [...rubric.criteria.map((c) => c.key), "overallScore", "errorsFound", "feedback"];
   return {
     type: "OBJECT",
     properties,
-    required: [...rubric.criteria.map((c) => c.key), "overallScore", "feedback"],
+    required: propertyOrdering,
+    propertyOrdering,
   };
 }
 
@@ -988,9 +1002,27 @@ const SPEAKING_SCORE_SCHEMA_WITH_CONTENT = {
     pronunciationScore: { type: "NUMBER" },
     fluencyScore: { type: "NUMBER" },
     overallScore: { type: "NUMBER" },
+    errorsFound: { type: "ARRAY", items: { type: "STRING" } },
     feedback: { type: "STRING" },
   },
-  required: ["transcript", "contentScore", "pronunciationScore", "fluencyScore", "overallScore", "feedback"],
+  required: [
+    "transcript",
+    "contentScore",
+    "pronunciationScore",
+    "fluencyScore",
+    "overallScore",
+    "errorsFound",
+    "feedback",
+  ],
+  propertyOrdering: [
+    "transcript",
+    "contentScore",
+    "pronunciationScore",
+    "fluencyScore",
+    "overallScore",
+    "errorsFound",
+    "feedback",
+  ],
 };
 
 const SPEAKING_SCORE_SCHEMA_IS_CORRECT = {
@@ -1001,9 +1033,27 @@ const SPEAKING_SCORE_SCHEMA_IS_CORRECT = {
     pronunciationScore: { type: "NUMBER" },
     fluencyScore: { type: "NUMBER" },
     overallScore: { type: "NUMBER" },
+    errorsFound: { type: "ARRAY", items: { type: "STRING" } },
     feedback: { type: "STRING" },
   },
-  required: ["transcript", "isCorrect", "pronunciationScore", "fluencyScore", "overallScore", "feedback"],
+  required: [
+    "transcript",
+    "isCorrect",
+    "pronunciationScore",
+    "fluencyScore",
+    "overallScore",
+    "errorsFound",
+    "feedback",
+  ],
+  propertyOrdering: [
+    "transcript",
+    "isCorrect",
+    "pronunciationScore",
+    "fluencyScore",
+    "overallScore",
+    "errorsFound",
+    "feedback",
+  ],
 };
 
 // Read Aloud only — per the rulebook, content is never marked for this
@@ -1017,9 +1067,11 @@ const SPEAKING_SCORE_SCHEMA_FLUENCY_ONLY = {
     pronunciationScore: { type: "NUMBER" },
     fluencyScore: { type: "NUMBER" },
     overallScore: { type: "NUMBER" },
+    errorsFound: { type: "ARRAY", items: { type: "STRING" } },
     feedback: { type: "STRING" },
   },
-  required: ["transcript", "pronunciationScore", "fluencyScore", "overallScore", "feedback"],
+  required: ["transcript", "pronunciationScore", "fluencyScore", "overallScore", "errorsFound", "feedback"],
+  propertyOrdering: ["transcript", "pronunciationScore", "fluencyScore", "overallScore", "errorsFound", "feedback"],
 };
 
 type SpeakingPromptAndSchema = {
